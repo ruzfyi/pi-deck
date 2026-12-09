@@ -3,6 +3,9 @@
 This is a "volume mixer"/"Streamdeck" like implementation using Circle.
 
 ```bash
+# Clone with submodules, or initialize submodules after pulling:
+git submodule update --init --recursive
+
 # pre initialization steps
 
 cd circle
