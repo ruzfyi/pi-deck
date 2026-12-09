@@ -249,9 +249,9 @@ static void draw_dashboard(void)
     printf("\n=== USB ===\n%s\n",
            usb_fd >= 0 ? "Connected" : "Not connected (retrying)");
     printf("\n%s\n"
-           "Commands: MASTER|5, VOL|id|-5, PLAY_PAUSE, NEXT, PREVIOUS, LIST, QUIT\n"
+           "USB RX Debug: %s\n"
            "Ctrl+C to stop\n> %s",
-           feedback, typing);
+           feedback, feedback, typing);
     fflush(stdout);
 }
 
@@ -326,8 +326,7 @@ static void emit_line(const char *fmt, ...)
     if (dashboard) {
         display_line(line);
     } else {
-        puts(line);
-        fflush(stdout);
+        // Suppress stdout output when interface is disabled or dashboard is off
     }
 }
 
@@ -477,6 +476,43 @@ static int adjust_app(unsigned id, int delta)
         return 0;
 
     apply_delta(delta);
+    op_success = 0;
+    return wait_op(pa_context_set_sink_input_volume(
+               pa_ctx, id, &query_volume, done_cb, NULL))
+           && op_success;
+}
+
+static void set_volume_percent(int target)
+{
+    if (target < 0)
+        target = 0;
+    if (target > 100)
+        target = 100;
+
+    pa_cvolume_scale(&query_volume,
+                     (pa_volume_t)(target * (double)PA_VOLUME_NORM / 100.0));
+}
+
+static int set_master(int vol)
+{
+    if (!master_info())
+        return 0;
+
+    set_volume_percent(vol);
+    op_success = 0;
+    return wait_op(pa_context_set_sink_volume_by_name(
+               pa_ctx, default_sink, &query_volume, done_cb, NULL))
+           && op_success;
+}
+
+static int set_app(unsigned id, int vol)
+{
+    query_found = 0;
+    if (!wait_op(pa_context_get_sink_input_info(pa_ctx, id, input_cb, NULL)) ||
+        !query_found)
+        return 0;
+
+    set_volume_percent(vol);
     op_success = 0;
     return wait_op(pa_context_set_sink_input_volume(
                pa_ctx, id, &query_volume, done_cb, NULL))
@@ -915,9 +951,80 @@ static int delta_ok(int delta)
     return delta >= -MAX_DELTA && delta <= MAX_DELTA;
 }
 
+static void set_encoder_volume(unsigned id, int vol)
+{
+    if (vol < 0 || vol > 100)
+        return;
+
+    if (id == 1) {
+        if (master_vol != vol) {
+            if (set_master(vol)) {
+                master_vol = vol;
+                snprintf(master_display, sizeof master_display, "%d%%", master_vol);
+                draw_dashboard();
+            }
+        }
+    } else if (id >= 2 && id <= NUM_APP_ENCODERS + 1) {
+        struct audio_app *app = encoder_app((int)id - 2);
+        if (app && app->vol != vol) {
+            if (set_app(app->id, vol)) {
+                app->vol = vol;
+                for (unsigned i = 0; i < app_line_count; i++) {
+                    if (strstr(app_lines[i], app->name)) {
+                        snprintf(app_lines[i], sizeof app_lines[0],
+                                 "%-30.30s %3d%%  (ID: %u)", app->name, vol, app->id);
+                        break;
+                    }
+                }
+                draw_dashboard();
+            }
+        }
+    }
+}
+
+static void handle_device_packet(const char *line)
+{
+    const char *p = line;
+    while (*p) {
+        if (*p == '[') {
+            p++;
+            unsigned slot = 0;
+            while (*p >= '0' && *p <= '9') {
+                slot = slot * 10 + (*p - '0');
+                p++;
+            }
+            if (*p == ',') {
+                p++;
+                if (*p == 'N' || *p == 'n') {
+                    p++;
+                } else {
+                    int vol = 0;
+                    int neg = 0;
+                    if (*p == '-') {
+                        neg = 1;
+                        p++;
+                    }
+                    while (*p >= '0' && *p <= '9') {
+                        vol = vol * 10 + (*p - '0');
+                        p++;
+                    }
+                    if (neg) vol = -vol;
+
+                    if (vol >= 0 && vol <= 100 && slot >= 1 && slot <= NUM_APP_ENCODERS + 1) {
+                        set_encoder_volume(slot, vol);
+                    }
+                }
+            }
+        } else {
+            p++;
+        }
+    }
+}
+
 /* Accepted lines:
- *   <encoder>,<delta>     from the USB device, e.g. "2,-5"
- *   MASTER|<delta>        keyboard
+ *   [1,<vol>],[2,<vol>],[3,<vol>] from the USB device (absolute volumes or 'N')
+ *   <encoder>,<delta>             from the USB device, e.g. "2,-5"
+ *   MASTER|<delta>                keyboard
  *   VOL|<id>|<delta>      keyboard (id as shown on the dashboard)
  *   PLAY_PAUSE | NEXT | PREVIOUS | LIST | QUIT
  */
@@ -926,9 +1033,10 @@ static void command(const char *line)
     unsigned id;
     int delta, used = 0;
 
-    /* Ignore our own packets if the device echoes them back. */
-    if (line[0] == '[')
+    if (line[0] == '[') {
+        handle_device_packet(line);
         return;
+    }
 
     if (sscanf(line, "%u,%d%n", &id, &delta, &used) == 2 && !line[used]) {
         if (id >= 1 && id <= NUM_APP_ENCODERS + 1 && delta_ok(delta))
@@ -1020,7 +1128,6 @@ static void reader_feed(struct line_reader *r, char c, int editing)
     }
 }
 
-/* Read available bytes; handle partial lines and EOF/disconnects. */
 static void receive(int fd, struct line_reader *r)
 {
     char buf[256];
@@ -1036,6 +1143,25 @@ static void receive(int fd, struct line_reader *r)
         else
             input_open = 0;
         return;
+    }
+
+    if (fd == usb_fd) {
+        // Null-terminate received chunk to print it safely as a debug string
+        char dbg_buf[256];
+        size_t copy_len = (n < (ssize_t)sizeof(dbg_buf) - 1) ? (size_t)n : sizeof(dbg_buf) - 1;
+        memcpy(dbg_buf, buf, copy_len);
+        dbg_buf[copy_len] = '\0';
+        
+        // Strip trailing newlines/returns for clean feedback display
+        for (int i = strlen(dbg_buf) - 1; i >= 0; i--) {
+            if (dbg_buf[i] == '\r' || dbg_buf[i] == '\n') {
+                dbg_buf[i] = '\0';
+            } else {
+                break;
+            }
+        }
+        snprintf(feedback, sizeof feedback, "RX: %s", dbg_buf);
+        draw_dashboard();
     }
 
     editing = dashboard && fd == STDIN_FILENO;
@@ -1148,6 +1274,16 @@ static void shutdown_all(void)
 int main(int argc, char **argv)
 {
     int status = 1;
+    int no_interface = 0;
+    const char *usb_path = NULL;
+
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--no-interface") || !strcmp(argv[i], "-n")) {
+            no_interface = 1;
+        } else if (!usb_path) {
+            usb_path = argv[i];
+        }
+    }
 
     install_signal_handlers();
 
@@ -1161,10 +1297,15 @@ int main(int argc, char **argv)
     if (!bus)
         fprintf(stderr, "No session D-Bus; media metadata unavailable\n");
 
-    setup_usb(argc > 1 ? argv[1] : NULL);
-    setup_terminal();
+    setup_usb(usb_path);
+    if (!no_interface) {
+        setup_terminal();
+    } else {
+        printf("started\n");
+        fflush(stdout);
+    }
 
-    if (!dashboard)
+    if (!dashboard && !no_interface)
         fprintf(stderr, "Commands: LIST, VOL|id|delta, MASTER|delta, "
                         "PLAY_PAUSE, NEXT, PREVIOUS, QUIT\n");
 
